@@ -20,8 +20,25 @@ var DefaultTableNameHandler = func(db *DB, defaultTableName string) string {
 // lock for mutating global cached model metadata
 var structsLock sync.Mutex
 
-// global cache of model metadata
+// global cache of model metadata; only fully-built *ModelStruct values are
+// ever stored here, so readers never observe a partial entry.
 var modelStructsMap sync.Map
+
+// coordination for in-progress builds. A build owner installs an entry here
+// before running the build; other goroutines that collide on the same
+// hashKey build a redundant local copy (to avoid cross-goroutine cycle
+// deadlocks) and race to Store the final value into modelStructsMap.
+var inflightModelStructs sync.Map
+
+type modelStructKey struct {
+	singularTable bool
+	reflectType   reflect.Type
+}
+
+type inflightBuild struct {
+	ms   *ModelStruct  // allocated at ownership time, mutated through the build
+	done chan struct{} // closed when build (including defers) completes
+}
 
 // ModelStruct model definition
 type ModelStruct struct {
@@ -156,10 +173,19 @@ func (scope *Scope) GetModelStruct() *ModelStruct {
 }
 
 func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *ModelStruct {
-	var modelStruct ModelStruct
+	return scope.getModelStructOwned(rootScope, allFields, nil)
+}
+
+// getModelStructOwned performs the cache lookup and build coordination. The
+// owned map carries in-progress builds belonging to the current goroutine so
+// that deferred relationship-builders which recurse back into the cache see
+// the builder's own partial pointer (preserving today's implicit support for
+// cyclic and self-referential models) without publishing that partial to any
+// other goroutine.
+func (scope *Scope) getModelStructOwned(rootScope *Scope, allFields []*StructField, owned map[modelStructKey]*ModelStruct) *ModelStruct {
 	// Scope value can't be nil
 	if scope.Value == nil {
-		return &modelStruct
+		return &ModelStruct{}
 	}
 
 	reflectType := reflect.ValueOf(scope.Value).Type()
@@ -169,10 +195,9 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 
 	// Scope value need to be a struct
 	if reflectType.Kind() != reflect.Struct {
-		return &modelStruct
+		return &ModelStruct{}
 	}
 
-	// Get Cached model struct
 	isSingularTable := false
 	if scope.db != nil && scope.db.parent != nil {
 		scope.db.parent.RLock()
@@ -180,15 +205,109 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 		scope.db.parent.RUnlock()
 	}
 
-	hashKey := struct {
-		singularTable bool
-		reflectType   reflect.Type
-	}{isSingularTable, reflectType}
+	hashKey := modelStructKey{singularTable: isSingularTable, reflectType: reflectType}
+
+	// Fast path: fully built and published.
 	if value, ok := modelStructsMap.Load(hashKey); ok && value != nil {
 		return value.(*ModelStruct)
 	}
 
-	modelStruct.ModelType = reflectType
+	// Same-goroutine re-entry (cycles, self-reference): return our partial.
+	if partial, ok := owned[hashKey]; ok {
+		return partial
+	}
+
+	// Try to claim ownership of this hashKey.
+	newBuild := &inflightBuild{
+		ms:   &ModelStruct{ModelType: reflectType},
+		done: make(chan struct{}),
+	}
+	existing, loaded := inflightModelStructs.LoadOrStore(hashKey, newBuild)
+	if loaded && existing.(*inflightBuild) != newBuild {
+		// Another goroutine owns this hashKey. Rather than wait on its done
+		// channel (which would deadlock if the two goroutines own opposite
+		// ends of a cycle), build a redundant local copy. Final Store into
+		// modelStructsMap is last-writer-wins; the content is equivalent.
+		local := &ModelStruct{ModelType: reflectType}
+		buildModelStruct(scope, local, rootScope, allFields, withOwned(owned, hashKey, local))
+		modelStructsMap.Store(hashKey, local)
+		return local
+	}
+
+	// We own the build.
+	ms := newBuild.ms
+	buildModelStruct(scope, ms, rootScope, allFields, withOwned(owned, hashKey, ms))
+	modelStructsMap.Store(hashKey, ms)
+	close(newBuild.done)
+	inflightModelStructs.Delete(hashKey)
+	return ms
+}
+
+// withOwned returns a new owned map that includes (key, ms), without
+// mutating the caller's map — so sibling builds in the same call tree don't
+// see each other's partials.
+func withOwned(owned map[modelStructKey]*ModelStruct, key modelStructKey, ms *ModelStruct) map[modelStructKey]*ModelStruct {
+	next := make(map[modelStructKey]*ModelStruct, len(owned)+1)
+	for k, v := range owned {
+		next[k] = v
+	}
+	next[key] = ms
+	return next
+}
+
+// getStructFieldsOwned is the owned-threaded equivalent of GetStructFields,
+// used from inside deferred relationship-builders so that recursive lookups
+// into cyclic types see the current goroutine's partial builds.
+func (scope *Scope) getStructFieldsOwned(owned map[modelStructKey]*ModelStruct) []*StructField {
+	return scope.getModelStructOwned(scope, make([]*StructField, 0), owned).StructFields
+}
+
+// primaryKeyDBNameOwned returns the primary key DBName of scope's model,
+// using owned-threading so it is safe to call from inside a build's defers.
+// Mirrors (*Scope).PrimaryKey() but without going through Fields().
+func (scope *Scope) primaryKeyDBNameOwned(owned map[modelStructKey]*ModelStruct) string {
+	ms := scope.getModelStructOwned(scope, make([]*StructField, 0), owned)
+	if len(ms.PrimaryFields) == 0 {
+		return ""
+	}
+	if len(ms.PrimaryFields) > 1 {
+		for _, f := range ms.PrimaryFields {
+			if f.DBName == "id" || f.Name == "id" {
+				return f.DBName
+			}
+		}
+	}
+	return ms.PrimaryFields[0].DBName
+}
+
+// primaryStructFieldsOwned returns the PrimaryFields of scope's model under
+// owned-threading.
+func (scope *Scope) primaryStructFieldsOwned(owned map[modelStructKey]*ModelStruct) []*StructField {
+	return scope.getModelStructOwned(scope, make([]*StructField, 0), owned).PrimaryFields
+}
+
+// tableNameOwned mirrors (*Scope).TableName() but routes the underlying
+// ModelStruct lookup through owned, so it is safe to call from inside a
+// build's defers.
+func (scope *Scope) tableNameOwned(owned map[modelStructKey]*ModelStruct) string {
+	if scope.Search != nil && len(scope.Search.tableName) > 0 {
+		return scope.Search.tableName
+	}
+	if tabler, ok := scope.Value.(tabler); ok {
+		return tabler.TableName()
+	}
+	if tabler, ok := scope.Value.(dbTabler); ok {
+		return tabler.TableName(scope.db)
+	}
+	ms := scope.getModelStructOwned(scope, make([]*StructField, 0), owned)
+	return ms.TableName(scope.db.Model(scope.Value))
+}
+
+// buildModelStruct populates ms with reflectType's fields and registers
+// deferred relationship-builders. All defers fire when this function returns,
+// so callers can safely publish ms to modelStructsMap afterwards.
+func buildModelStruct(scope *Scope, modelStruct *ModelStruct, rootScope *Scope, allFields []*StructField, owned map[modelStructKey]*ModelStruct) {
+	reflectType := modelStruct.ModelType
 
 	// Get all fields
 	for i := 0; i < reflectType.NumField(); i++ {
@@ -241,7 +360,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 					field.IsNormal = true
 				} else if _, ok := field.TagSettingsGet("EMBEDDED"); ok || fieldStruct.Anonymous {
 					// is embedded struct
-					for _, subField := range scope.New(fieldValue).getModelStruct(rootScope, allFields).StructFields {
+					for _, subField := range scope.New(fieldValue).getModelStructOwned(rootScope, allFields, owned).StructFields {
 						subField = subField.clone()
 						subField.Names = append([]string{fieldStruct.Name}, subField.Names...)
 						if prefix, ok := field.TagSettingsGet("EMBEDDED_PREFIX"); ok {
@@ -337,15 +456,17 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 											associationJoinTableDBNames = strings.Split(foreignKey, ",")
 										}
 
+										toStructFields := toScope.getStructFieldsOwned(owned)
+
 										// if no association foreign keys defined with tag
 										if len(associationForeignKeys) == 0 {
-											for _, field := range toScope.PrimaryFields() {
+											for _, field := range toScope.primaryStructFieldsOwned(owned) {
 												associationForeignKeys = append(associationForeignKeys, field.DBName)
 											}
 										}
 
 										for idx, name := range associationForeignKeys {
-											if field, ok := toScope.FieldByName(name); ok {
+											if field := getForeignField(name, toStructFields); field != nil {
 												// association foreign keys (db names)
 												relationship.AssociationForeignFieldNames = append(relationship.AssociationForeignFieldNames, field.DBName)
 
@@ -368,7 +489,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 								} else {
 									// User has many comments, associationType is User, comment use UserID as foreign key
 									var associationType = reflectType.Name()
-									var toFields = toScope.GetStructFields()
+									var toFields = toScope.getStructFieldsOwned(owned)
 									relationship.Kind = "has_many"
 
 									if polymorphic, _ := field.TagSettingsGet("POLYMORPHIC"); polymorphic != "" {
@@ -382,7 +503,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 											if value, ok := field.TagSettingsGet("POLYMORPHIC_VALUE"); ok {
 												relationship.PolymorphicValue = value
 											} else {
-												relationship.PolymorphicValue = scope.TableName()
+												relationship.PolymorphicValue = scope.tableNameOwned(owned)
 											}
 											polymorphicType.IsForeignKey = true
 										}
@@ -417,7 +538,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 												}
 											}
 											if len(associationForeignKeys) == 0 && len(foreignKeys) == 1 {
-												associationForeignKeys = []string{rootScope.PrimaryKey()}
+												associationForeignKeys = []string{rootScope.primaryKeyDBNameOwned(owned)}
 											}
 										} else if len(foreignKeys) != len(associationForeignKeys) {
 											scope.Err(errors.New("invalid foreign keys, should have same length"))
@@ -460,7 +581,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 								associationType           = reflectType.Name()
 								relationship              = &Relationship{}
 								toScope                   = scope.New(reflect.New(field.Struct.Type).Interface())
-								toFields                  = toScope.GetStructFields()
+								toFields                  = toScope.getStructFieldsOwned(owned)
 								tagForeignKeys            []string
 								tagAssociationForeignKeys []string
 							)
@@ -486,7 +607,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 									if value, ok := field.TagSettingsGet("POLYMORPHIC_VALUE"); ok {
 										relationship.PolymorphicValue = value
 									} else {
-										relationship.PolymorphicValue = scope.TableName()
+										relationship.PolymorphicValue = scope.tableNameOwned(owned)
 									}
 									polymorphicType.IsForeignKey = true
 								}
@@ -525,7 +646,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 											}
 										}
 										if len(associationForeignKeys) == 0 && len(foreignKeys) == 1 {
-											associationForeignKeys = []string{rootScope.PrimaryKey()}
+											associationForeignKeys = []string{rootScope.primaryKeyDBNameOwned(owned)}
 										}
 									} else if len(foreignKeys) != len(associationForeignKeys) {
 										scope.Err(errors.New("invalid foreign keys, should have same length"))
@@ -563,7 +684,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 								if len(foreignKeys) == 0 {
 									// generate foreign keys & association foreign keys
 									if len(associationForeignKeys) == 0 {
-										for _, primaryField := range toScope.PrimaryFields() {
+										for _, primaryField := range toScope.primaryStructFieldsOwned(owned) {
 											foreignKeys = append(foreignKeys, field.Name+primaryField.Name)
 											associationForeignKeys = append(associationForeignKeys, primaryField.Name)
 										}
@@ -588,7 +709,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 											}
 										}
 										if len(associationForeignKeys) == 0 && len(foreignKeys) == 1 {
-											associationForeignKeys = []string{toScope.PrimaryKey()}
+											associationForeignKeys = []string{toScope.primaryKeyDBNameOwned(owned)}
 										}
 									} else if len(foreignKeys) != len(associationForeignKeys) {
 										scope.Err(errors.New("invalid foreign keys, should have same length"))
@@ -645,10 +766,6 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 			modelStruct.PrimaryFields = append(modelStruct.PrimaryFields, field)
 		}
 	}
-
-	modelStructsMap.Store(hashKey, &modelStruct)
-
-	return &modelStruct
 }
 
 // GetStructFields get model's field structs
